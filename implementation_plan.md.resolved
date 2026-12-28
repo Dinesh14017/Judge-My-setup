@@ -1,0 +1,223 @@
+# Judge My Setup — Debug + Feature Completion Plan
+
+Complete audit of the existing codebase has been performed. This plan addresses all 6 steps in the required order.
+
+---
+
+## Root Cause Analysis
+
+### BUG 1: Auth Failure
+The backend [.env](file:///c:/Users/dines/judge-my-setup/.env) has `SUPABASE_SERVICE_KEY` set to the **anon/publishable key** (`sb_publishable__...`). The backend uses this single key to create a Supabase client that calls `sb.auth.sign_up()` and `sb.auth.sign_in_with_password()`. These Supabase auth methods require the **anon key**, not the service-role key.
+
+**Fix:** Since we only have the anon key available, the backend auth routes should use an anon-key client for sign_up/sign_in operations. A service-role key is only needed for admin DB operations (which we're not actually doing — we're using RLS-aware table operations). We'll restructure to use the anon key for everything, which is correct for this architecture pattern. Additionally, the frontend login stores the token in `localStorage` but the Navbar never reads it — users appear logged out even after successful login.
+
+### BUG 2: Upload blocked by auth
+Once auth is fixed, upload works. No code bugs in the upload path itself.
+
+---
+
+## Proposed Changes
+
+### Step 1: Fix Authentication
+
+#### [MODIFY] [config.py](file:///c:/Users/dines/judge-my-setup/backend/core/config.py)
+- Rename `supabase_service_key` → `supabase_key` with fallback to either env var
+- Add `supabase_jwt_secret` (optional, for local JWT decode)
+
+#### [MODIFY] [.env](file:///c:/Users/dines/judge-my-setup/.env)
+- Rename `SUPABASE_SERVICE_KEY` → `SUPABASE_KEY`
+- Add comments distinguishing key types
+
+#### [NEW] [auth_utils.py](file:///c:/Users/dines/judge-my-setup/backend/utils/auth_utils.py)
+- Shared [get_supabase()](file:///c:/Users/dines/judge-my-setup/backend/services/gallery_service.py#21-28) singleton
+- Shared [get_current_user()](file:///c:/Users/dines/judge-my-setup/backend/api/auth.py#92-115) FastAPI dependency that extracts user from JWT
+- Eliminates duplicated [_get_sb()](file:///c:/Users/dines/judge-my-setup/backend/api/auth.py#21-27) and auth boilerplate from every route
+
+#### [MODIFY] [auth.py](file:///c:/Users/dines/judge-my-setup/backend/api/auth.py)
+- Use shared supabase client
+- Wrap responses in `{success, data, message}` format
+
+#### [MODIFY] [upload.py](file:///c:/Users/dines/judge-my-setup/backend/api/upload.py)
+- Use shared [get_current_user](file:///c:/Users/dines/judge-my-setup/backend/api/auth.py#92-115) dependency instead of inline auth
+
+#### [MODIFY] [analysis.py](file:///c:/Users/dines/judge-my-setup/backend/api/analysis.py)
+- Use shared [get_current_user](file:///c:/Users/dines/judge-my-setup/backend/api/auth.py#92-115) dependency
+
+#### [MODIFY] [gallery.py](file:///c:/Users/dines/judge-my-setup/backend/api/gallery.py)
+- Use shared [get_current_user](file:///c:/Users/dines/judge-my-setup/backend/api/auth.py#92-115) dependency
+
+#### [NEW] [AuthProvider.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/components/AuthProvider.tsx)
+- React context providing `{user, token, login, logout, isLoading}`
+- Reads from localStorage on mount
+- Provides auth state to entire app
+
+#### [MODIFY] [layout.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/app/layout.tsx)
+- Wrap app in `<AuthProvider>`
+
+#### [MODIFY] [Navbar.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/components/Navbar.tsx)
+- Show user name + logout button when authenticated
+- Hide login/signup when authenticated
+
+#### [MODIFY] [login/page.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/app/login/page.tsx)
+- Use AuthProvider context instead of raw localStorage
+- Redirect if already logged in
+
+#### [MODIFY] [signup/page.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/app/signup/page.tsx)
+- Use AuthProvider context
+
+#### [MODIFY] [dashboard/page.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/app/dashboard/page.tsx)
+- Add auth guard — redirect to login if not authenticated
+- Use token from context
+
+---
+
+### Step 2: Fix Upload + YOLO
+
+#### [MODIFY] [config.py](file:///c:/Users/dines/judge-my-setup/backend/core/config.py)
+- Change `max_upload_size_mb` default from 10 → 5
+
+#### [MODIFY] [upload.py](file:///c:/Users/dines/judge-my-setup/backend/api/upload.py)
+- Use the shared auth dependency (done in Step 1)
+
+No other changes needed — YOLO service already has mock fallback, scoring engine works, suggestion service works with Ollama fallback.
+
+---
+
+### Step 3: Fix Ollama Integration
+
+#### [MODIFY] [setup.py](file:///c:/Users/dines/judge-my-setup/backend/models/setup.py)
+- Add `highlights: list[str]` field to [AnalysisResult](file:///c:/Users/dines/judge-my-setup/frontend/src/lib/api.ts#29-35)
+
+#### [MODIFY] [suggestion_service.py](file:///c:/Users/dines/judge-my-setup/backend/services/suggestion_service.py)
+- Update system prompt to require `highlights` array in JSON response
+- Update [_parse_response](file:///c:/Users/dines/judge-my-setup/backend/services/suggestion_service.py#117-145) to extract highlights
+- Update [generate_suggestions](file:///c:/Users/dines/judge-my-setup/backend/services/suggestion_service.py#49-90) return type to include highlights
+- Update fallback to include highlights
+- Return `{commentary, improvements, highlights}` matching required spec
+
+#### [MODIFY] [analysis.py](file:///c:/Users/dines/judge-my-setup/backend/api/analysis.py)
+- Pass highlights through to [AnalysisResult](file:///c:/Users/dines/judge-my-setup/frontend/src/lib/api.ts#29-35)
+
+#### [MODIFY] [api.ts](file:///c:/Users/dines/judge-my-setup/frontend/src/lib/api.ts)
+- Add `highlights: string[]` to [AnalysisResult](file:///c:/Users/dines/judge-my-setup/frontend/src/lib/api.ts#29-35) type
+
+#### [MODIFY] [dashboard/page.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/app/dashboard/page.tsx)
+- Display highlights section in results
+
+---
+
+### Step 4: Interior Inspiration Engine
+
+#### [NEW] [inspiration.py](file:///c:/Users/dines/judge-my-setup/backend/models/inspiration.py)
+- `InspirationTheme` enum: minimalist, gamer, cozy_study, startup_founder, dark_academia
+- `InspirationRequest` model
+- `InspirationResult` model with layout_suggestions, color_palette, furniture_suggestions, budget_level
+
+#### [NEW] [inspiration_service.py](file:///c:/Users/dines/judge-my-setup/backend/services/inspiration_service.py)
+- Ollama-based generation with theme-specific prompt
+- Structured JSON response parsing
+- Fallback per-theme static suggestions
+
+#### [NEW] [inspiration.py (route)](file:///c:/Users/dines/judge-my-setup/backend/api/inspiration.py)
+- `POST /api/inspiration/generate` — generate inspiration for a theme
+- `GET /api/inspiration/themes` — list available themes
+
+#### [MODIFY] [main.py](file:///c:/Users/dines/judge-my-setup/backend/main.py)
+- Register inspiration router
+
+#### [NEW] [inspiration/page.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/app/inspiration/page.tsx)
+- Theme selector cards
+- Display generated results (layout, colors, furniture, budget)
+
+#### [MODIFY] [api.ts](file:///c:/Users/dines/judge-my-setup/frontend/src/lib/api.ts)
+- Add inspiration API functions
+
+#### [MODIFY] [Navbar.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/components/Navbar.tsx)
+- Add "Inspiration" link
+
+---
+
+### Step 5: AR MVP Foundation
+
+#### [NEW] [ar.py (model)](file:///c:/Users/dines/judge-my-setup/backend/models/ar.py)
+- `ARObject` model: id, name, type, model_url, thumbnail_url
+- `ARPlacement` model: object_id, position, rotation, scale
+
+#### [NEW] [ar_service.py](file:///c:/Users/dines/judge-my-setup/backend/services/ar_service.py)
+- Static catalog of AR objects (poster, LED strip, monitor)
+- Save/load placements (Supabase)
+
+#### [NEW] [ar.py (route)](file:///c:/Users/dines/judge-my-setup/backend/api/ar.py)
+- `GET /api/ar/catalog` — list AR objects
+- `POST /api/ar/placements` — save placements
+
+#### [MODIFY] [main.py](file:///c:/Users/dines/judge-my-setup/backend/main.py)
+- Register AR router
+
+#### Frontend: Install three.js
+- `npm install three @types/three`
+
+#### [NEW] [ar/page.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/app/ar/page.tsx)
+- Three.js scene with orbit controls
+- Object catalog sidebar
+- Click to add poster/LED/monitor to scene
+- Drag to move, scroll to resize
+
+#### [MODIFY] [Navbar.tsx](file:///c:/Users/dines/judge-my-setup/frontend/src/components/Navbar.tsx)
+- Add "AR Preview" link
+
+---
+
+### Step 6: Production Hardening
+
+#### [MODIFY] [main.py](file:///c:/Users/dines/judge-my-setup/backend/main.py)
+- Add central exception handler middleware
+- Add startup validation for required env vars
+- Standardize all error responses
+
+#### [MODIFY] all route files
+- Ensure all responses use `{success: true, data: {}, message: ""}`
+
+#### [MODIFY] [.env](file:///c:/Users/dines/judge-my-setup/.env)
+- Use env-based config, no hardcoded localhost
+
+---
+
+## Verification Plan
+
+### Automated — Backend Health Check
+```bash
+cd c:\Users\dines\judge-my-setup\backend
+python -m uvicorn main:app --host 0.0.0.0 --port 8000
+# In another terminal:
+curl http://localhost:8000/health
+```
+
+### Browser Testing — Auth Flow
+1. Navigate to `http://localhost:3000/signup` → create account
+2. Verify redirect to `/dashboard`
+3. Verify Navbar shows user name + Logout button
+4. Click Logout → verify redirect to home, Navbar shows Login/Signup
+5. Navigate to `/login` → log in with created account
+6. Verify redirect to `/dashboard`
+
+### Browser Testing — Upload + Analysis
+1. Log in, go to Dashboard
+2. Upload an image file (< 5MB, JPG/PNG)
+3. Verify upload completes, analysis returns scores + commentary + improvements + highlights
+4. Verify detected objects and scorecard render
+
+### Browser Testing — Inspiration Engine
+1. Navigate to `/inspiration`
+2. Select a theme (e.g., "Gamer")
+3. Verify layout suggestions, color palette, furniture suggestions, budget level display
+
+### Browser Testing — AR Preview
+1. Navigate to `/ar`
+2. Verify Three.js scene renders
+3. Click on catalog items (poster, LED, monitor) to add to scene
+4. Verify objects appear in scene
+
+### Manual Verification by User
+- Verify Supabase connection works with your project's keys
+- Verify Ollama is running locally if you want real AI suggestions
